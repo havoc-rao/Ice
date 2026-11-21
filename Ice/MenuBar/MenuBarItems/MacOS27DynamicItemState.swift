@@ -61,6 +61,10 @@ struct MacOS27RuntimeItemRegistry<Element> {
         return identity
     }
 
+    func element(for identity: String, owner: String) -> Element? {
+        entries.first { $0.identity == identity && $0.owner == owner }?.element
+    }
+
     mutating func removeUnavailableOwners(_ owners: Set<String>) {
         entries.removeAll { !owners.contains($0.owner) }
     }

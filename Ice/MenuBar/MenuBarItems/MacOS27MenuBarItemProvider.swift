@@ -37,10 +37,19 @@ enum MacOS27MenuBarItemProvider {
         return lastOverflowControlFrames
     }
 
-    /// A single main-thread batch for our own controls only. Do not take the
-    /// background scan lock here: its owner may be waiting for the main thread.
+    struct OwnMenuBarSnapshot {
+        let items: [MenuBarItem]
+        let contentFrames: [String: CGRect]
+    }
+
     @MainActor
     static func ownMenuBarItems() -> [MenuBarItem] {
+        ownMenuBarSnapshot().items
+    }
+
+    /// Keeps fresh owner content and hosted bounds in the same main-thread batch.
+    @MainActor
+    static func ownMenuBarSnapshot(on displayID: CGDirectDisplayID? = nil) -> OwnMenuBarSnapshot {
         let frames = NSScreen.screens.map { screen in
             let display = CGDisplayBounds(screen.displayID)
             return CGRect(x: display.minX, y: display.minY, width: display.width, height: maxItemHeight)
@@ -51,13 +60,16 @@ enum MacOS27MenuBarItemProvider {
             menuBarFrames: frames,
             includeSupplementaryMetadata: false
         ).items
-        for identifier in [ControlItem.Identifier.visible.rawValue, MenuBarItemTag.nativeBoundary(for: .hidden).title] {
-            let matches = items.filter { $0.identityTitle == identifier }
-            if let first = matches.first, matches.contains(where: { $0.bounds != first.bounds }) {
-                return [] // Distinct hosted variants are not a settled pair.
-            }
+        var contentFrames = [String: CGRect]()
+        for (identifier, variants) in Dictionary(grouping: items, by: \.identityTitle) {
+            guard let first = variants.first,
+                  variants.allSatisfy({ $0.bounds == first.bounds }) else { continue }
+            contentFrames[identifier] = first.bounds
         }
-        return assemble(items)
+        return OwnMenuBarSnapshot(
+            items: applyingAgentGeometry(to: assemble(items), on: displayID),
+            contentFrames: contentFrames
+        )
     }
 
     /// Performs an accessibility action on an item's element, which works
@@ -100,13 +112,28 @@ enum MacOS27MenuBarItemProvider {
             return lhs.bounds.minX < rhs.bounds.minX
         }
         let index = item.tag.instanceIndex
-        guard let rawItem = candidates.indices.contains(index) ? candidates[index] : candidates.first else {
+        let liveElement = (candidates.indices.contains(index) ? candidates[index] : candidates.first)?.element
+        var retainedElement: UIElement?
+        if liveElement == nil, index == 0, item.tag.title.hasPrefix(MacOS27RuntimeItemIdentity.prefix) {
+            let references = owners.compactMap { owner -> UIElement? in
+                guard pids.contains(owner.processIdentifier), owner.launchDate != nil,
+                      namespace(for: owner) == item.tag.namespace,
+                      let native = runtimeIdentities.element(for: item.tag.title, owner: runtimeOwner(owner)) else { return nil }
+                let element = UIElement(native)
+                guard AXHelpers.pid(for: element) == owner.processIdentifier,
+                      let role: String = try? element.attribute(.role),
+                      ["AXMenuBarItem", Role.menuItem.rawValue, Role.button.rawValue].contains(role) else { return nil }
+                return element
+            }
+            if references.count == 1 { retainedElement = references.first }
+        }
+        guard let targetElement = liveElement ?? retainedElement else {
             logger.error("No accessibility element for \(item.logString, privacy: .public)")
             return false
         }
 
         let preferred: [Action] = showingMenu ? [.showMenu, .press] : [.press, .showMenu]
-        for element in [rawItem.element] + AXHelpers.children(for: rawItem.element) {
+        for element in [targetElement] + AXHelpers.children(for: targetElement) {
             let actions = (try? element.actions()) ?? []
             guard let action = preferred.first(where: actions.contains) else {
                 continue
@@ -237,19 +264,35 @@ enum MacOS27MenuBarItemProvider {
     /// overflow still look stacked there. MenuBarAgent draws the bar, and its
     /// per-item containers carry the positions it actually used.
     struct AgentGeometry {
-        /// Container frames per owning process, ordered left to right.
-        var framesByOwner = [pid_t: [CGRect]]()
+        var containers = [MacOS27HostedItemGeometry.Container]()
         /// Frames of MenuBarAgent's overflow buttons.
         var overflowFrames = [CGRect]()
     }
 
-    static func agentGeometry() -> AgentGeometry {
+    static func agentGeometry(
+        requestedOwners: Set<pid_t>? = nil,
+        recordDiagnostics: Bool = false
+    ) -> AgentGeometry {
         var geometry = AgentGeometry()
+        let ownPID = ProcessInfo.processInfo.processIdentifier
         let agents = NSWorkspace.shared.runningApplications
             .filter { $0.bundleIdentifier == "com.apple.MenuBarAgent" }
+        if recordDiagnostics {
+            logger.notice("Native geometry scan: Ice PID=\(ownPID), agents=\(agents.count)")
+        }
         for agent in agents {
-            guard let application = AXHelpers.application(for: agent) else { continue }
-            let windows: [UIElement] = (try? application.arrayAttribute(.windows)) ?? []
+            guard let application = AXHelpers.application(for: agent) else {
+                if recordDiagnostics { logger.notice("Native geometry: cannot read agent PID=\(agent.processIdentifier)") }
+                continue
+            }
+            let windows: [UIElement]
+            do {
+                windows = try application.arrayAttribute(.windows) ?? []
+            } catch {
+                if recordDiagnostics { logger.notice("Native geometry: agent windows unavailable (\(String(describing: error), privacy: .public))") }
+                continue
+            }
+            if recordDiagnostics { logger.notice("Native geometry: agent PID=\(agent.processIdentifier), windows=\(windows.count)") }
             for window in windows {
                 for child in AXHelpers.children(for: window) {
                     guard let frame = AXHelpers.frame(for: child) else { continue }
@@ -259,42 +302,137 @@ enum MacOS27MenuBarItemProvider {
                         geometry.overflowFrames.append(frame)
                         continue
                     }
-                    // The container nests the owning app's own element.
-                    let owner = AXHelpers.children(for: child)
-                        .compactMap { AXHelpers.pid(for: $0) }
-                        .first { $0 != agent.processIdentifier } ?? childPID
-                    guard let owner else { continue }
-                    geometry.framesByOwner[owner, default: []].append(frame)
+                    var descendants = [(element: child, depth: 0)]
+                    var owners = Set<pid_t>()
+                    var identified = [MacOS27HostedItemGeometry.Container]()
+                    var index = 0
+                    var isComplete = true
+                    while index < descendants.count, index < 64 {
+                        let entry = descendants[index]
+                        index += 1
+                        do {
+                            guard let owner = AXHelpers.pid(for: entry.element) else {
+                                isComplete = false
+                                continue
+                            }
+                            if owner != agent.processIdentifier {
+                                owners.insert(owner)
+                                if let requestedOwners, !requestedOwners.contains(owner) { continue }
+                            }
+                            let attributes = try entry.element.attributes()
+                            if owner != agent.processIdentifier {
+                                let identifier: String? = attributes.contains(.identifier)
+                                    ? try entry.element.attribute(.identifier) : nil
+                                if let identifier = nonEmpty(identifier) {
+                                    guard let itemFrame = AXHelpers.frame(for: entry.element) else {
+                                        isComplete = false
+                                        continue
+                                    }
+                                    identified.append(.init(owner: owner, identifier: identifier, frame: itemFrame))
+                                }
+                            }
+                            if entry.depth < 3, attributes.contains(.children) {
+                                let children: [UIElement] = try entry.element.arrayAttribute(.children) ?? []
+                                descendants.append(contentsOf: children.map {
+                                    (element: $0, depth: entry.depth + 1)
+                                })
+                            }
+                        } catch {
+                            isComplete = false
+                            if recordDiagnostics, owners.contains(ownPID) || childPID == ownPID {
+                                logger.notice("Native geometry: Ice subtree read failed at depth \(entry.depth): \(String(describing: error), privacy: .public)")
+                            }
+                        }
+                    }
+                    if recordDiagnostics, owners.contains(ownPID) || childPID == ownPID {
+                        let identifiers = identified.map { "\($0.identifier ?? "none")=\($0.frame.debugDescription)" }.joined(separator: "; ")
+                        logger.notice("Native geometry: Ice host frame=\(frame.debugDescription, privacy: .public), complete=\(isComplete), scanned=\(index)/\(descendants.count), owners=\(owners.sorted().description, privacy: .public), descendants=[\(identifiers, privacy: .public)]")
+                    }
+                    guard isComplete, index == descendants.count,
+                          owners.count == 1, let owner = owners.first else { continue }
+                    if let requestedOwners, !requestedOwners.contains(owner) { continue }
+                    if let container = MacOS27HostedItemGeometry.identifiedContainer(
+                        owner: owner, hostFrame: frame, descendants: identified
+                    ) {
+                        geometry.containers.append(container)
+                    } else if identified.isEmpty {
+                        geometry.containers.append(.init(owner: owner, identifier: nil, frame: frame))
+                    } else if recordDiagnostics, owner == ownPID {
+                        logger.notice("Native geometry: no unique Ice control inside host \(frame.debugDescription, privacy: .public)")
+                    }
                 }
             }
-        }
-        for (owner, frames) in geometry.framesByOwner {
-            geometry.framesByOwner[owner] = frames.sorted { $0.minX < $1.minX }
         }
         return geometry
     }
 
+    @MainActor
+    static func logNativeControlDiagnostics(displayID: CGDirectDisplayID) {
+        let display = CGDisplayBounds(displayID)
+        let strip = CGRect(x: display.minX, y: display.minY, width: display.width, height: maxItemHeight)
+        let raw = rawItems(
+            from: .current,
+            displayBounds: nil,
+            menuBarFrames: NSScreen.screens.map { screen in
+                let bounds = CGDisplayBounds(screen.displayID)
+                return CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: maxItemHeight)
+            },
+            includeSupplementaryMetadata: false,
+            includingOffscreenItems: true
+        )
+        let rawDescription = raw.items.filter {
+            MenuBarItemTag(namespace: $0.namespace, title: $0.identityTitle).isControlItem
+        }.map { "\($0.identityTitle)=\($0.bounds.debugDescription) owner=\($0.ownerPID)" }.joined(separator: "; ")
+        logger.notice("Native geometry: display=\(displayID), strip=\(strip.debugDescription, privacy: .public), owner snapshot complete=\(raw.isComplete), controls=[\(rawDescription, privacy: .public)]")
+        let geometry = agentGeometry(recordDiagnostics: true)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let ownContainers = geometry.containers.filter { $0.owner == ownPID }
+        let containerDescription = ownContainers.map {
+            "\($0.identifier ?? "none")=\($0.frame.debugDescription)"
+        }.joined(separator: "; ")
+        logger.notice("Native geometry: accepted Ice containers=[\(containerDescription, privacy: .public)], total containers=\(geometry.containers.count), overflow frames=\(geometry.overflowFrames.description, privacy: .public)")
+    }
+
     /// Replaces each item's frame with the one MenuBarAgent drew it at, and
     /// marks the items it isn't drawing at all.
-    private static func applyingAgentGeometry(to items: [MenuBarItem]) -> [MenuBarItem] {
-        let geometry = agentGeometry()
-        guard !geometry.framesByOwner.isEmpty else { return items }
-
-        // Match an owner's items to its containers left to right.
-        var nextIndexByOwner = [pid_t: Int]()
-        var frameByTag = [MenuBarItemTag: CGRect]()
-        for item in items.sorted(by: { $0.bounds.minX < $1.bounds.minX }) {
-            let owner = item.sourcePID ?? item.ownerPID
-            guard let frames = geometry.framesByOwner[owner] else { continue }
-            let index = nextIndexByOwner[owner, default: 0]
-            guard frames.indices.contains(index) else { continue }
-            nextIndexByOwner[owner] = index + 1
-            frameByTag[item.tag] = frames[index]
-        }
+    private static func applyingAgentGeometry(
+        to items: [MenuBarItem], on requestedDisplayID: CGDirectDisplayID? = nil
+    ) -> [MenuBarItem] {
+        let geometry = agentGeometry(requestedOwners: Set(items.map { $0.sourcePID ?? $0.ownerPID }))
+        let displayID = requestedDisplayID ?? Bridging.getActiveMenuBarDisplayID() ?? CGMainDisplayID()
+        let display = CGDisplayBounds(displayID)
+        let menuBarFrames = [CGRect(x: display.minX, y: display.minY, width: display.width, height: maxItemHeight)]
+        let frameByTag = MacOS27HostedItemGeometry.resolve(
+            items: items.map { item in
+                .init(
+                    key: item.tag,
+                    owner: item.sourcePID ?? item.ownerPID,
+                    identifier: item.tag.title,
+                    bounds: item.bounds,
+                    requiresIdentity: item.isControlItem
+                )
+            },
+            containers: geometry.containers,
+            menuBarFrames: menuBarFrames
+        )
         let allFrames = Array(frameByTag.values)
 
         return items.map { item in
-            guard let frame = frameByTag[item.tag] else { return item }
+            guard let frame = frameByTag[item.tag] else {
+                guard item.isControlItem else { return item }
+                logger.debug("No unambiguous hosted frame for \(item.tag.description, privacy: .public) on display \(displayID)")
+                return MenuBarItem(
+                    tag: item.tag,
+                    windowID: item.windowID,
+                    ownerPID: item.ownerPID,
+                    sourcePID: item.sourcePID,
+                    bounds: item.bounds,
+                    title: item.title,
+                    accessibilityHelp: item.accessibilityHelp,
+                    accessibilityValue: item.accessibilityValue,
+                    isOnScreen: false
+                )
+            }
             let overlapsOverflow = geometry.overflowFrames.contains { $0.intersects(frame) }
             let overlapsOther = allFrames.contains { other in
                 other != frame && other.intersection(frame).width > 6
@@ -536,7 +674,10 @@ enum MacOS27MenuBarItemProvider {
             }
             return lhs.bounds.minX < rhs.bounds.minX
         }
-        var seenIceControlItems = Set<String>()
+        let indices = MacOS27HostedItemGeometry.uniqueControlIndices(
+            identifiers: sorted.map { MenuBarItemTag(namespace: $0.namespace, title: $0.identityTitle) },
+            isControl: { $0.isControlItem }
+        )
         var seenRuntimeItems = Set<String>()
         var nextIndexByIdentity = [String: Int]()
         let ambiguousRuntimeItems = Set(Dictionary(grouping: rawItems, by: \.identityTitle).compactMap { title, items in
@@ -565,6 +706,13 @@ enum MacOS27MenuBarItemProvider {
         }
         let contentItems = rawItems.filter { !isNativeOverflowControl($0) }
         func isDrawn(_ rawItem: RawItem) -> Bool {
+            let tag = MenuBarItemTag(namespace: rawItem.namespace, title: rawItem.identityTitle)
+            if tag.isControlItem, rawItems.contains(where: {
+                $0.namespace == rawItem.namespace && $0.identityTitle == rawItem.identityTitle &&
+                    $0.bounds != rawItem.bounds
+            }) {
+                return false
+            }
             if overflowFrames.contains(where: { $0.intersects(rawItem.bounds) }) {
                 return false
             }
@@ -577,7 +725,8 @@ enum MacOS27MenuBarItemProvider {
             }
         }
 
-        return sorted.compactMap { rawItem in
+        return indices.compactMap { index in
+            let rawItem = sorted[index]
             guard !isNativeOverflowControl(rawItem) else {
                 return nil
             }
@@ -588,18 +737,6 @@ enum MacOS27MenuBarItemProvider {
                 else {
                     return nil
                 }
-            }
-
-            // AppKit publishes both the primary scene and a presentation
-            // variant for Ice's NSStatusItems on macOS 27. They have the same
-            // accessibility identifier and represent one logical button. Ice
-            // control identifiers are unique, so retain only one variant.
-            if
-                rawItem.namespace == .ice,
-                ControlItem.Identifier(rawValue: rawItem.identityTitle) != nil,
-                !seenIceControlItems.insert(rawItem.identityTitle).inserted
-            {
-                return nil
             }
 
             let identity = "\(rawItem.namespace):\(rawItem.identityTitle)"

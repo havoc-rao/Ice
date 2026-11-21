@@ -32,25 +32,41 @@ enum MacOS27DynamicItemStateTests {
               "the second item retains its identity when enumerated first")
         check(first == registry.identity(for: updated, owner: "A", now: 4, equals: sameObject),
               "reversing enumeration order does not swap identities")
+        check(registry.element(for: first, owner: "A")?.id == initial.id,
+              "a concealed identity retrieves only its exact retained AX object")
+        check(registry.element(for: second, owner: "A")?.id == 11,
+              "same-label items keep distinct retained action targets")
+        check(registry.element(for: first, owner: "B") == nil,
+              "an action lookup cannot cross process lifetimes")
+        check(registry.element(for: initial.label, owner: "A") == nil,
+              "an action target is never guessed from its visible label")
         let replacement = registry.identity(for: Element(id: 12, label: initial.label), owner: "A", now: 5, equals: sameObject)
         check(replacement != first, "unequal reconstructed objects are not guessed from their old label")
         check(registry.count == 3, "registry reaches but does not exceed its configured bound")
         let otherOwner = registry.identity(for: updated, owner: "B", now: 6, equals: sameObject)
         check(otherOwner != first, "the same object key in a different owner lifetime is distinct")
         check(registry.count == 3, "inserting a fourth object evicts the least recently observed reference")
+        check(registry.element(for: second, owner: "A") == nil,
+              "an evicted reference cannot be used as an action target")
         check(first == registry.identity(for: updated, owner: "A", now: 7, equals: sameObject),
               "a more recently observed object survives bounded eviction")
         registry.removeUnavailableOwners(["A"])
         check(registry.count == 2, "references from an exited owner are removed")
+        check(registry.element(for: otherOwner, owner: "B") == nil,
+              "an exited owner's saved object cannot be pressed")
         let longHidden = registry.identity(for: updated, owner: "A", now: 36_000, equals: sameObject)
         check(longHidden == first, "long concealment does not expire a live owner's item identity")
         registry.removeUnavailableOwners([])
         check(registry.count == 0, "exited owners release all their retained references")
+        check(registry.element(for: first, owner: "A") == nil,
+              "owner cleanup invalidates retained action lookups")
         let fresh = registry.identity(for: updated, owner: "A", now: 36_001, equals: sameObject)
         check(fresh != first, "an exited owner's reference is not rebound by label or position")
         var newSession = MacOS27RuntimeItemRegistry<Element>()
         check(fresh != newSession.identity(for: updated, owner: "A", now: 19, equals: sameObject),
               "runtime tokens cannot collide across Ice launches")
+        check(newSession.element(for: fresh, owner: "A") == nil,
+              "a prior session's token cannot retrieve a new session's action target")
         check(MacOS27RuntimeItemIdentity.isStoredIdentifier("org.swiftbar:\(fresh)#0"),
               "persisted runtime assignments can be removed on restart")
         check(!MacOS27RuntimeItemIdentity.isStoredIdentifier("com.apple.controlcenter:com.apple.menuextra.wifi#0"),

@@ -590,7 +590,7 @@ private struct IceBarItemView: View {
             return nil
         }
         icon.size = CGSize(width: 18, height: 18)
-        let image = NSImage(size: CGSize(width: 28, height: 22), flipped: false) { bounds in
+        let image = NSImage(size: CGSize(width: 32, height: 22), flipped: false) { bounds in
             icon.draw(in: CGRect(
                 x: (bounds.width - icon.size.width) / 2,
                 y: (bounds.height - icon.size.height) / 2,
@@ -649,7 +649,7 @@ private enum IceBarGlyphImages {
             }
             return nil
         }
-        let image = centeredImage(trimmed, scale: capturedImage.scale)
+        guard let image = centeredImage(trimmed, scale: capturedImage.scale) else { return nil }
         image.isTemplate = glyph.isTemplate
         if MacOS27GlyphDebug.isEnabled {
             MacOS27GlyphDebug.write(glyph.image, name: "\(tag)-glyph")
@@ -661,30 +661,17 @@ private enum IceBarGlyphImages {
         return image
     }
 
-    /// Draws a glyph centered in a slot of uniform height. Apps report status
-    /// item frames with different vertical offsets, so crops taken from those
-    /// frames place their glyphs at different heights.
-    private static func centeredImage(_ glyph: CGImage, scale: CGFloat) -> NSImage {
-        let glyphSize = CGSize(
-            width: CGFloat(glyph.width) / scale,
-            height: CGFloat(glyph.height) / scale
-        )
-        let horizontalPadding: CGFloat = 7
-        let slotSize = CGSize(
-            width: glyphSize.width + horizontalPadding * 2,
-            height: max(22, glyphSize.height)
-        )
-        return NSImage(size: slotSize, flipped: false) { bounds in
+    /// Keeps ordinary glyph centers equally spaced without squeezing wide text.
+    private static func centeredImage(_ glyph: CGImage, scale: CGFloat) -> NSImage? {
+        guard let layout = IceBarGlyphLayout(
+            pixelSize: CGSize(width: glyph.width, height: glyph.height), scale: scale
+        ) else { return nil }
+        return NSImage(size: layout.slotSize, flipped: false) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else {
                 return false
             }
             context.interpolationQuality = .high
-            context.draw(glyph, in: CGRect(
-                x: ((bounds.width - glyphSize.width) / 2).rounded(),
-                y: ((bounds.height - glyphSize.height) / 2).rounded(),
-                width: glyphSize.width,
-                height: glyphSize.height
-            ))
+            context.draw(glyph, in: layout.glyphFrame)
             return true
         }
     }

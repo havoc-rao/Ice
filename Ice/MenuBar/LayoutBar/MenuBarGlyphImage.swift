@@ -79,7 +79,7 @@ enum MenuBarGlyphImage {
             let fraction = height > 1 ? Double(y) / Double(height - 1) : 0
             let top = topBackgrounds[x]
             let bottom = bottomBackgrounds[x]
-            return (0..<3).map { top[$0] + ($0 < bottom.count ? (bottom[$0] - top[$0]) * fraction : 0) }
+            return (0..<3).map { top[$0] + (bottom[$0] - top[$0]) * fraction }
         }
 
         let luminance: ([Double]) -> Double = { $0[0] * 0.2126 + $0[1] * 0.7152 + $0[2] * 0.0722 }
@@ -136,7 +136,7 @@ enum MenuBarGlyphImage {
                     ? (color - pixelBackground[channel]) / max(0.05, 1 - pixelBackground[channel])
                     : (pixelBackground[channel] - color) / max(0.05, pixelBackground[channel])
             }
-            guard let strongest = fractions.max(), strongest > 0.35 else {
+            guard let strongest = fractions.max(), strongest > 0.75 else {
                 continue
             }
             solidCount += 1

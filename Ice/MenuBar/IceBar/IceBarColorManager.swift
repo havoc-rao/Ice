@@ -12,6 +12,7 @@ final class IceBarColorManager: ObservableObject {
     private weak var iceBarPanel: IceBarPanel?
 
     private var windowImage: CGImage?
+    private var backgroundSampleState = IceBarBackgroundSampleState()
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -75,19 +76,20 @@ final class IceBarColorManager: ObservableObject {
             Publishers.Merge4(
                 NSWorkspace.shared.notificationCenter
                     .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
-                    .replace(with: ()),
+                    .replace(with: true),
                 NotificationCenter.default
                     .publisher(for: NSApplication.didChangeScreenParametersNotification)
-                    .replace(with: ()),
+                    .replace(with: true),
                 DistributedNotificationCenter.default()
                     .publisher(for: DistributedNotificationCenter.interfaceThemeChangedNotification)
-                    .replace(with: ()),
+                    .replace(with: true),
                 Timer.publish(every: 5, on: .main, in: .default)
                     .autoconnect()
-                    .replace(with: ())
+                    .replace(with: false)
             )
             .receive(on: DispatchQueue.main)
-            .sink { [weak self, weak iceBarPanel] in
+            .sink { [weak self, weak iceBarPanel] invalidateImage in
+                if invalidateImage { self?.backgroundSampleState.invalidate() }
                 guard
                     let self,
                     let iceBarPanel,
@@ -110,6 +112,17 @@ final class IceBarColorManager: ObservableObject {
     }
 
     private func updateWindowImage(for screen: NSScreen) {
+        let context = IceBarBackgroundSampleState.Context(
+            displayID: screen.displayID, frame: screen.frame, scale: screen.backingScaleFactor
+        )
+        if backgroundSampleState.context != context {
+            windowImage = nil
+            colorInfo = nil
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard backgroundSampleState.needsRefresh(for: context, at: now) else { return }
+        backgroundSampleState.recordAttempt(for: context, at: now)
+
         let windows = WindowInfo.createWindows(option: .onScreen)
         let displayID = screen.displayID
 

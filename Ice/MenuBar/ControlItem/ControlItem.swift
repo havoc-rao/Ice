@@ -575,6 +575,16 @@ final class ControlItem {
         settingsItem.keyEquivalentModifierMask = .command
         menu.addItem(settingsItem)
 
+        if #available(macOS 27.0, *) {
+            let alignmentItem = NSMenuItem(
+                title: "修复隐藏边界…",
+                action: #selector(alignNativeHidingBoundary),
+                keyEquivalent: ""
+            )
+            alignmentItem.target = self
+            menu.addItem(alignmentItem)
+        }
+
         menu.addItem(.separator())
 
         let searchItem = NSMenuItem(
@@ -651,6 +661,11 @@ final class ControlItem {
         }
         let menu = createMenu(with: appState)
         statusItem.showMenu(menu)
+    }
+
+    @objc private func alignNativeHidingBoundary() {
+        guard #available(macOS 27.0, *) else { return }
+        appState?.menuBarManager.beginNativeBoundaryAlignment()
     }
 
     /// Toggles the menu bar section associated with the given menu item.

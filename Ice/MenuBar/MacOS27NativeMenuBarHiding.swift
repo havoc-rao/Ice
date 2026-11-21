@@ -17,6 +17,11 @@ final class MacOS27NativeMenuBarHiding {
     private let logger = Logger(category: "MacOS27NativeMenuBarHiding")
 
     private var spacers = [MenuBarSection.Name: Spacer]()
+    private var alignment = MacOS27ManualBoundaryAlignmentState(
+        keepsBoundaryVisible: UserDefaults.standard.bool(forKey: "Ice.KeepNativeHidingBoundaryVisible")
+    )
+
+    var isManualAlignmentActive: Bool { alignment.isActive }
 
     isolated deinit {
         removeAll()
@@ -49,13 +54,42 @@ final class MacOS27NativeMenuBarHiding {
         item.button?.isEnabled = false
         item.button?.setAccessibilityIdentifier(name)
         spacers[section] = Spacer(item: item)
-        withdraw(item)
+        if section == .hidden, alignment.keepsBoundaryVisible {
+            showNarrow(item)
+        } else {
+            withdraw(item)
+        }
     }
 
-    /// AppKit reserves a real slot even for a one-point item. Publish the
-    /// narrow boundary only while an explicit operation needs a drag handle.
-    func prepareForHiding(anchorPosition: CGFloat) {
+    func prepareForHiding(anchorPosition: CGFloat) -> Bool {
+        guard !alignment.isActive else { return false }
+        let requiresLayoutSettle = spacers[.hidden].map {
+            !$0.item.isVisible || $0.item.length != 1
+        } ?? true
         prepare(section: .hidden, anchorPosition: anchorPosition)
+        if let spacer = spacers[.hidden] { showNarrow(spacer.item) }
+        return requiresLayoutSettle
+    }
+
+    func showAlignmentHandle(anchorPosition: CGFloat) {
+        guard !alignment.isActive else { return }
+        prepare(section: .hidden, anchorPosition: anchorPosition)
+        guard let spacer = spacers[.hidden] else { return }
+        if !alignment.keepsBoundaryVisible {
+            UserDefaults.standard.set(true, forKey: "Ice.KeepNativeHidingBoundaryVisible")
+        }
+        alignment.begin()
+        spacer.item.button?.title = "│"
+        spacer.item.button?.image = nil
+        spacer.item.button?.toolTip = "按住 Command，将此标记拖到 Ice 图标紧邻左侧，再点击 Ice"
+        spacer.item.button?.isEnabled = true
+        if spacer.item.length != NSStatusItem.squareLength { spacer.item.length = NSStatusItem.squareLength }
+        if !spacer.item.isVisible { spacer.item.isVisible = true }
+    }
+
+    func finishManualAlignment() {
+        guard alignment.isActive else { return }
+        alignment.finish()
         if let spacer = spacers[.hidden] { showNarrow(spacer.item) }
     }
 
@@ -74,6 +108,9 @@ final class MacOS27NativeMenuBarHiding {
     }
 
     private func showNarrow(_ item: NSStatusItem) {
+        if item.button?.title.isEmpty == false { item.button?.title = "" }
+        if item.button?.image != nil { item.button?.image = nil }
+        if item.button?.toolTip != nil { item.button?.toolTip = nil }
         if item.length != 1 { item.length = 1 }
         if item.button?.isEnabled == false { item.button?.isEnabled = true }
         if !item.isVisible { item.isVisible = true }
@@ -104,9 +141,14 @@ final class MacOS27NativeMenuBarHiding {
         screen: NSScreen,
         controlFrame: CGRect? = nil
     ) {
+        if section == .hidden, alignment.isActive { return }
         guard hidden else {
             guard let spacer = spacers[section] else { return }
-            withdraw(spacer.item)
+            if section == .hidden, alignment.keepsBoundaryVisible {
+                showNarrow(spacer.item)
+            } else {
+                withdraw(spacer.item)
+            }
             return
         }
 
@@ -150,6 +192,7 @@ final class MacOS27NativeMenuBarHiding {
     /// a time, so macOS draws them long enough to be photographed.
     @available(macOS 27.0, *)
     func setConcealingLength(_ length: CGFloat, section: MenuBarSection.Name, anchorPosition: CGFloat) {
+        if section == .hidden, alignment.isActive { return }
         prepare(section: section, anchorPosition: anchorPosition)
         guard let spacer = spacers[section] else { return }
         let clamped = max(1, length)

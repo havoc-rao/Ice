@@ -5,6 +5,7 @@
 
 import Cocoa
 import Combine
+import Dispatch
 import OSLog
 import Semaphore
 
@@ -408,7 +409,8 @@ extension MenuBarItemManager {
     func alignNativeHidingBoundary(
         updatingCache: Bool,
         displayID: CGDirectDisplayID? = nil,
-        allowingDrag: Bool = true
+        allowingDrag: Bool = true,
+        requiresLayoutSettle: Bool = true
     ) async -> Bool {
         guard let appState else { return false }
         let controller = appState.menuBarManager.macOS27Controller
@@ -417,8 +419,11 @@ extension MenuBarItemManager {
         // ready. Never use saved positions or retained frames for this check.
         if
             let displayID,
-            !controller.isLayoutEditing,
-            !appState.settings.advanced.enableAlwaysHiddenSection,
+            MacOS27NativeBoundary.canUseImmediateHide(
+                isLayoutEditing: controller.isLayoutEditing,
+                usesIceBar: appState.settings.general.useIceBar,
+                alwaysHiddenSectionEnabled: appState.settings.advanced.enableAlwaysHiddenSection
+            ),
             !Task.isCancelled
         {
             // Normally ready in this event turn. A freshly hosted scene may
@@ -436,11 +441,24 @@ extension MenuBarItemManager {
         }
         // Reinsertion changes native hit regions before AX updates all owners.
         // Let that one layout transaction finish before resolving a drag.
-        do { try await Task.sleep(for: .milliseconds(200)) } catch { return false }
+        if requiresLayoutSettle {
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return false }
+        }
         var snapshot = await currentMacOS27ReorderSnapshot(appState: appState)
         // A withdrawn boundary takes a short native layout pass to reappear.
         // Never substitute a retained (possibly concealed) frame for this read.
-        for _ in 0 ..< 6 where snapshot.first(matching: .nativeBoundary(for: .hidden)) == nil {
+        func hasUsablePair(_ items: [MenuBarItem]) -> Bool {
+            guard let ice = items.first(matching: .visibleControlItem),
+                  let boundary = items.first(matching: .nativeBoundary(for: .hidden)),
+                  ice.isOnScreen, boundary.isOnScreen else { return false }
+            return NSScreen.screens.contains { screen in
+                (displayID == nil || screen.displayID == displayID) &&
+                    MacOS27NativeBoundary.canDrag(
+                        from: boundary.bounds, to: ice.bounds, on: CGDisplayBounds(screen.displayID)
+                    )
+            }
+        }
+        for _ in 0 ..< 6 where !hasUsablePair(snapshot) {
             do { try await Task.sleep(for: .milliseconds(35)) } catch { return false }
             snapshot = await currentMacOS27ReorderSnapshot(appState: appState)
         }
@@ -452,16 +470,25 @@ extension MenuBarItemManager {
             let iceFound = snapshot.first(matching: .visibleControlItem) != nil
             let boundaryFound = snapshot.first(matching: .nativeBoundary(for: .hidden)) != nil
             logger.error("Can't find Ice's items in \(snapshot.count) menu bar items (button: \(iceFound), boundary: \(boundaryFound))")
+            MacOS27MenuBarItemProvider.logNativeControlDiagnostics(
+                displayID: displayID ?? Bridging.getActiveMenuBarDisplayID() ?? CGMainDisplayID()
+            )
             return false
         }
 
+        guard hasUsablePair(snapshot) else {
+            logger.error("Unsafe native pair: boundary \(boundary.bounds.debugDescription, privacy: .public) (drawn: \(boundary.isOnScreen)), Ice \(ice.bounds.debugDescription, privacy: .public) (drawn: \(ice.isOnScreen))")
+            MacOS27MenuBarItemProvider.logNativeControlDiagnostics(
+                displayID: displayID ?? Bridging.getActiveMenuBarDisplayID() ?? CGMainDisplayID()
+            )
+            return false
+        }
         let destination = MoveDestination.leftOfItem(ice)
         let order = snapshot.sorted { $0.bounds.minX < $1.bounds.minX }.map(\.tag)
         logger.notice("Preparing native boundary \(boundary.bounds.debugDescription, privacy: .public) beside Ice \(ice.bounds.debugDescription, privacy: .public)")
         if !MacOS27NativeBoundary.isImmediatelyBefore(boundary.tag, ice.tag, in: order) {
-            // Never take over the pointer without an explicit user action.
-            guard allowingDrag else {
-                logger.notice("Not dragging Ice's boundary without a user action")
+            guard controller.isLayoutEditing, allowingDrag else {
+                logger.notice("Ice's boundary needs native manual alignment; use Repair Hiding Boundary")
                 return false
             }
             guard await performMacOS27NativeMove(
@@ -474,6 +501,7 @@ extension MenuBarItemManager {
         }
         guard
             !Task.isCancelled,
+            hasUsablePair(snapshot),
             let currentIce = snapshot.first(matching: .visibleControlItem),
             let currentBoundary = snapshot.first(matching: .nativeBoundary(for: .hidden)),
             MacOS27NativeBoundary.side(of: currentBoundary.bounds, relativeTo: currentIce.bounds) == .left,
@@ -498,14 +526,17 @@ extension MenuBarItemManager {
 
     @available(macOS 27.0, *)
     private func nativeHidingBoundaryIsReady(on displayID: CGDirectDisplayID) -> Bool {
-        let items = MacOS27MenuBarItemProvider.ownMenuBarItems()
+        let snapshot = MacOS27MenuBarItemProvider.ownMenuBarSnapshot(on: displayID)
         let boundaryTag = MenuBarItemTag.nativeBoundary(for: .hidden)
         guard
             NSScreen.screens.contains(where: { $0.displayID == displayID }),
-            let boundary = items.first(matching: boundaryTag),
-            let ice = items.first(matching: .visibleControlItem),
+            let boundary = snapshot.items.first(matching: boundaryTag),
+            let ice = snapshot.items.first(matching: .visibleControlItem),
+            let content = snapshot.contentFrames[boundaryTag.title],
+            boundary.isOnScreen, ice.isOnScreen,
             MacOS27NativeBoundary.canCheckImmediateHide(
-                boundary: boundary.bounds, control: ice.bounds, display: CGDisplayBounds(displayID)
+                boundary: boundary.bounds, control: ice.bounds,
+                display: CGDisplayBounds(displayID), narrowContent: content
             )
         else {
             return false
@@ -514,9 +545,12 @@ extension MenuBarItemManager {
         // system-wide hit map can still describe the previous native layout
         // after our owner geometry has settled, so it must not gate a resize.
         // Actual drag operations continue to verify their input targets.
-        let checked = MacOS27MenuBarItemProvider.ownMenuBarItems()
-        return checked.first(matching: boundaryTag)?.bounds == boundary.bounds &&
-            checked.first(matching: .visibleControlItem)?.bounds == ice.bounds
+        let checked = MacOS27MenuBarItemProvider.ownMenuBarSnapshot(on: displayID)
+        guard let checkedBoundary = checked.items.first(matching: boundaryTag),
+              let checkedIce = checked.items.first(matching: .visibleControlItem) else { return false }
+        return checkedBoundary.isOnScreen && checkedIce.isOnScreen &&
+            checkedBoundary.bounds == boundary.bounds && checkedIce.bounds == ice.bounds &&
+            checked.contentFrames[boundaryTag.title] == content
     }
 
     /// Caches the current menu bar items, regardless of whether the
@@ -1408,11 +1442,6 @@ extension MenuBarItemManager {
         }
         logger.notice("Clicked \(item.logString, privacy: .public) at \(clickPoint.debugDescription, privacy: .public)")
 
-        // The items are visible now, so refresh the Ice Bar's images.
-        Task {
-            await appState.imageCache.captureMacOS27Images(for: .hidden, onlyIfMissing: false)
-        }
-
         // Keep the items revealed while the menu or window the click opened is
         // on screen. If nothing opens, conceal them again after a moment.
         let deadline = ContinuousClock.now + .seconds(120)
@@ -1542,81 +1571,53 @@ extension MenuBarItemManager {
         let originalMouseLocation = try getMouseLocation()
         let source = try getEventSource(with: .combinedSessionState)
 
-        guard
-            let commandDown = CGEvent(
-                keyboardEventSource: source,
-                virtualKey: 0x37,
-                keyDown: true
-            ),
-            let commandUp = CGEvent(
-                keyboardEventSource: source,
-                virtualKey: 0x37,
-                keyDown: false
-            )
-        else {
+        guard let events = MacOS27NativeDragEvents.make(source: source, from: start, to: end) else {
             throw EventError.eventCreationFailure(item)
         }
-        commandDown.flags = .maskCommand
         var commandIsDown = false
         var mouseIsDown = false
 
-        func event(_ type: CGEventType, at point: CGPoint) throws -> CGEvent {
-            guard let event = CGEvent(
-                mouseEventSource: source,
-                mouseType: type,
-                mouseCursorPosition: point,
-                mouseButton: .left
-            ) else {
-                throw EventError.eventCreationFailure(item)
-            }
-            // Long moves need one non-coalesced sample for every crossed
-            // insertion boundary so crossing several neighbors is one drag.
-            event.flags = [.maskCommand, .maskNonCoalesced]
-            return event
+        func post(_ event: CGEvent) {
+            event.timestamp = DispatchTime.now().uptimeNanoseconds
+            event.post(tap: .cghidEventTap)
         }
 
-        let mouseUp = try event(.leftMouseUp, at: end)
-        // Suppress the user's own keyboard input while the synthetic Command
-        // key is down, so a keystroke can't become a Command shortcut.
         suppressLocalKeyboardEvents(for: source)
         MouseHelpers.hideCursor()
         defer {
-            if mouseIsDown { mouseUp.post(tap: .cghidEventTap) }
-            if commandIsDown {
-                commandUp.post(tap: .cghidEventTap)
-            }
+            if mouseIsDown { post(events.mouseUp) }
+            if commandIsDown { post(events.commandUp) }
             MouseHelpers.warpCursor(to: originalMouseLocation)
             MouseHelpers.showCursor()
             try? permitLocalEvents()
         }
 
         MouseHelpers.warpCursor(to: start)
-        commandDown.post(tap: .cghidEventTap)
+        post(events.moveToStart)
+        post(events.commandDown)
         commandIsDown = true
         await eventSleep(for: .milliseconds(24))
-        // Before mouse-down a cancelled request can still stop safely. Once
-        // pressed, finish the drag and release both inputs before unpinning.
-        try Task.checkCancellation()
-        try event(.leftMouseDown, at: start).post(tap: .cghidEventTap)
+        if Task.isCancelled {
+            post(events.commandUp)
+            commandIsDown = false
+            await eventSleep(for: .milliseconds(32))
+            throw CancellationError()
+        }
+        post(events.mouseDown)
         mouseIsDown = true
         await eventSleep(for: .milliseconds(55))
 
-        let distance = abs(end.x - start.x)
-        let steps = max(12, min(42, Int(ceil(distance / 6))))
-        for index in 1 ... steps {
-            let progress = CGFloat(index) / CGFloat(steps)
-            let point = CGPoint(
-                x: start.x + (end.x - start.x) * progress,
-                y: start.y + (end.y - start.y) * progress
-            )
-            try event(.leftMouseDragged, at: point).post(tap: .cghidEventTap)
-            await eventSleep(for: .milliseconds(5))
+        for event in events.dragged {
+            post(event)
+            await eventSleep(for: .milliseconds(8))
         }
         await eventSleep(for: .milliseconds(28))
-        mouseUp.post(tap: .cghidEventTap)
+        post(events.mouseUp)
         mouseIsDown = false
-        commandUp.post(tap: .cghidEventTap)
+        await eventSleep(for: .milliseconds(70))
+        post(events.commandUp)
         commandIsDown = false
+        await eventSleep(for: .milliseconds(32))
     }
 
     /// Layout sends a native drag, then observes the actual settled result.
@@ -1658,6 +1659,7 @@ extension MenuBarItemManager {
                 )
             }) else { return false }
             if isOwnBoundaryAlignment {
+                guard liveItem.isOnScreen, liveTarget.isOnScreen else { return false }
                 let center = liveItem.bounds.center
                 let hitElement = AXHelpers.element(at: center)
                 let hitIdentifier = hitElement.flatMap { AXHelpers.identifier(for: $0) }

@@ -4,7 +4,7 @@
 //
 
 import Combine
-import Foundation
+import Cocoa
 import OSLog
 
 /// A type that manages the permissions of the app.
@@ -37,6 +37,7 @@ final class AppPermissions: ObservableObject {
 
     /// Storage for internal observers.
     private var cancellable: AnyCancellable?
+    private var activationCancellable: AnyCancellable?
 
     /// The permissions required for full app functionality.
     var allPermissions: [Permission] {
@@ -55,6 +56,12 @@ final class AppPermissions: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updatePermissionsState()
+            }
+        self.activationCancellable = NotificationCenter.default
+            .publisher(for: NSApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.allPermissions.forEach { $0.refresh() }
             }
     }
 

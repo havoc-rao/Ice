@@ -66,23 +66,27 @@ class Permission: ObservableObject, Identifiable {
         configureCancellables()
     }
 
+    func refresh() {
+        let granted = check()
+        if hasPermission != granted {
+            hasPermission = granted
+        }
+    }
+
     /// Sets up the internal observers for the permission.
     private func configureCancellables() {
-        timerCancellable = Timer.publish(every: 1, on: .main, in: .default)
+        timerCancellable = Timer.publish(every: 1, on: .main, in: .common)
             .autoconnect()
             .merge(with: Just(.now))
             .sink { [weak self] _ in
-                guard let self else {
-                    return
-                }
-                let granted = check()
-                if hasPermission != granted { hasPermission = granted }
+                self?.refresh()
             }
     }
 
     /// Performs the request and opens the System Settings app to the appropriate pane.
     func performRequest() {
         request()
+        configureCancellables()
         if let settingsURL {
             NSWorkspace.shared.open(settingsURL)
         }

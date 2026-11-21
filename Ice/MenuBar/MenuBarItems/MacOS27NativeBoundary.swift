@@ -31,6 +31,24 @@ struct MacOS27NativeDragVisibilityState {
     }
 }
 
+struct MacOS27ManualBoundaryAlignmentState {
+    private(set) var isActive = false
+    private(set) var keepsBoundaryVisible: Bool
+
+    init(keepsBoundaryVisible: Bool = false) {
+        self.keepsBoundaryVisible = keepsBoundaryVisible
+    }
+
+    mutating func begin() {
+        isActive = true
+        keepsBoundaryVisible = true
+    }
+
+    mutating func finish() {
+        isActive = false
+    }
+}
+
 /// The visible Ice button, not a saved assignment or an invisible slot, is the
 /// user-facing boundary. Keep these decisions independent of event handling.
 enum MacOS27NativeBoundary {
@@ -38,11 +56,20 @@ enum MacOS27NativeBoundary {
         case left, right
     }
 
+    static func canUseImmediateHide(
+        isLayoutEditing: Bool, usesIceBar: Bool, alwaysHiddenSectionEnabled: Bool
+    ) -> Bool {
+        !isLayoutEditing && (usesIceBar || !alwaysHiddenSectionEnabled)
+    }
+
     /// Conservative quick-path geometry for the native narrow handle. This
     /// is only for resizing our own item, never for targeting mouse input.
     /// Callers reject ambiguous owner variants and recheck frames. Wider gaps,
     /// custom spacing and unsettled frames use the full ordering check.
-    static func canCheckImmediateHide(boundary: CGRect, control: CGRect, display: CGRect) -> Bool {
+    static func canCheckImmediateHide(
+        boundary: CGRect, control: CGRect, display: CGRect,
+        narrowContent: CGRect? = nil
+    ) -> Bool {
         let geometry = [
             boundary.minX, boundary.minY, boundary.width, boundary.height,
             control.minX, control.minY, control.width, control.height,
@@ -50,9 +77,17 @@ enum MacOS27NativeBoundary {
         guard
             geometry.allSatisfy(\.isFinite),
             canDrag(from: boundary, to: control, on: display),
-            boundary.width <= 3,
             abs(boundary.midY - control.midY) < 0.5
         else {
+            return false
+        }
+        if let content = narrowContent {
+            guard [content.minX, content.minY, content.width, content.height].allSatisfy(\.isFinite),
+                  content.width > 0, content.width <= 3, content.height > 0,
+                  boundary.contains(content),
+                  abs(content.midY - boundary.midY) < 0.5,
+                  boundary.width <= boundary.height else { return false }
+        } else if boundary.width > 3 {
             return false
         }
         let gap = control.minX - boundary.maxX
@@ -80,6 +115,14 @@ enum MacOS27NativeBoundary {
         let strip = CGRect(x: display.minX, y: display.minY, width: display.width, height: 40)
         return side(of: source, relativeTo: target) != nil &&
             strip.contains(source) && strip.contains(target)
+    }
+
+    static func canApplyConcealment(
+        requestGeneration: UInt64, currentGeneration: UInt64,
+        isCancelled: Bool, wantsHidden: Bool, isLayoutEditing: Bool, isRevealing: Bool
+    ) -> Bool {
+        requestGeneration == currentGeneration && !isCancelled && wantsHidden &&
+            !isLayoutEditing && !isRevealing
     }
 
     static func isImmediatelyBefore<Item: Equatable>(
